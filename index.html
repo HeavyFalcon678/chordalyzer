@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Chordalyzer</title>
+  <meta name="description" content="See the dominant notes of a song over time to help write guitar tabs.">
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <header class="top">
+    <h1>Chordalyzer</h1>
+    <p class="tagline">Dominant notes over time, for working out guitar tabs.</p>
+  </header>
+
+  <main>
+    <section class="panel input-panel">
+      <div class="tabs" role="tablist">
+        <button class="tab active" role="tab" data-tab="youtube" aria-selected="true">YouTube</button>
+        <button class="tab" role="tab" data-tab="file" aria-selected="false">Audio file</button>
+      </div>
+
+      <div class="tab-body" id="tab-youtube">
+        <form id="yt-form" class="row">
+          <input id="yt-url" type="text" placeholder="Paste a YouTube link" autocomplete="off" spellcheck="false">
+          <button type="submit">Load</button>
+        </form>
+        <div class="yt-layout">
+          <div class="player-wrap"><div id="yt-player"></div></div>
+          <div class="capture-box">
+            <div class="route">
+              <h3>Record from a YouTube tab <span class="badge">works with any video</span></h3>
+              <ol class="steps">
+                <li><a id="open-yt" class="button-link" href="https://www.youtube.com" target="_blank" rel="noopener">Open on YouTube ↗</a> and get the song ready to play.</li>
+                <li><button id="capture-tab-btn" class="primary">Capture YouTube tab</button>
+                  then pick that tab under <b>Chrome tab</b> and turn on <b>Share tab audio</b>.</li>
+                <li>Play the song there. When you're done, come back and click <b>Stop &amp; analyze</b>, or press <b>Stop sharing</b> in Chrome's bar.</li>
+              </ol>
+            </div>
+            <div class="route">
+              <h3>Or record the video embedded on this page</h3>
+              <button id="capture-btn">Capture embedded video</button>
+              <p class="muted small">Click <b>Load</b> first. Clicking the roll then jumps around the video itself, but many music videos won't play embedded on other sites.</p>
+            </div>
+            <p id="capture-info" class="muted"></p>
+            <details class="help">
+              <summary>Notes</summary>
+              <p>Tab audio capture only works in Chrome and Edge. In other browsers, use the <b>Audio file</b> tab. Keep the video unmuted while recording.</p>
+              <p>With the YouTube-tab route, the page plays back its own recording of the song. Clicking the roll and slowing playback both act on that recording.</p>
+            </details>
+          </div>
+        </div>
+      </div>
+
+      <div class="tab-body" id="tab-file" hidden>
+        <label id="drop-zone" class="drop-zone">
+          <input id="file-input" type="file" accept="audio/*,video/*" hidden>
+          <span>Drop an audio file here, or <u>browse</u></span>
+          <small class="muted">mp3, wav, ogg, m4a, flac… Decoded locally; nothing is uploaded.</small>
+        </label>
+      </div>
+    </section>
+
+    <section class="panel status-panel">
+      <span id="status" class="muted">No song loaded.</span>
+      <progress id="progress" max="1" value="0" hidden></progress>
+    </section>
+
+    <section class="panel roll-panel">
+      <audio id="audio" controls hidden></audio>
+      <div class="toolbar">
+        <label>Speed
+          <input id="speed" type="range" min="0.1" max="1" step="0.05" value="1">
+          <output id="speed-value" class="speed-value">1×</output>
+        </label>
+        <label title="Fast notes: sharper timing for quick passages, less precise on the lowest strings">Detail
+          <select id="detail">
+            <option value="balanced" selected>Balanced</option>
+            <option value="fast">Fast notes</option>
+          </select>
+        </label>
+        <span class="remove-group" title="Filter the song before analysing it. Files and YouTube-tab recordings play back filtered too.">Remove
+          <label class="check" title="Suppresses short hits (drums, percussion). Some cymbal wash and pick attack can remain."><input id="remove-drums" type="checkbox"> Drums</label>
+          <label class="check" title="Removes whatever is mixed dead centre: usually the singer, but also often the bass, kick and snare."><input id="remove-vocals" type="checkbox"> Vocals</label>
+        </span>
+        <label>A4 tuning
+          <input id="a4" type="number" min="400" max="480" step="0.5" value="440"> Hz
+        </label>
+        <label title="Linear shows quiet notes too; curved darkens them and lists only the strongest">Curve
+          <small class="muted">linear</small>
+          <input id="curve" type="range" min="1" max="5" step="0.1" value="2">
+          <small class="muted">curved</small>
+        </label>
+        <label title="Shift everything up (brighter, more quiet notes listed) or down (darker, fewer)">Level
+          <small class="muted">down</small>
+          <input id="level" type="range" min="-1" max="1" step="0.05" value="0">
+          <small class="muted">up</small>
+        </label>
+        <label class="check" title="Blue boxes around the detected notes"><input id="outlines" type="checkbox" checked> Outlines</label>
+        <label class="check" title="Fade the colour of everything that isn't a detected note, such as overtones"><input id="detected-only" type="checkbox"> Detected notes only</label>
+        <label class="check"><input id="follow" type="checkbox" checked> Follow playback</label>
+        <span class="hint muted">Wheel to scroll · Ctrl+wheel to zoom · click to seek · click a key to hear it · Space to play/pause · ←/→ to step · [ / ] for speed</span>
+      </div>
+      <div class="roll-layout">
+        <div id="roll" class="roll"></div>
+        <aside id="readout" class="readout">
+          <h2>At cursor</h2>
+          <p id="readout-time" class="readout-time">--:--</p>
+          <div class="band">
+            <label>Range <select id="band-lo" aria-label="Lowest note"></select></label>
+            <label>to <select id="band-hi" aria-label="Highest note"></select></label>
+          </div>
+          <ol id="readout-notes" class="readout-notes"></ol>
+          <div class="legend muted">
+            <p><span class="swatch heat"></span> colour = sound energy at that pitch, overtones included</p>
+            <p><span class="swatch detected"></span> blue box = detected note (what's listed above)</p>
+            <p><span class="swatch open"></span> open-string notes (standard tuning)</p>
+          </div>
+        </aside>
+      </div>
+    </section>
+  </main>
+
+  <footer class="muted">Everything runs in your browser. Results are estimates from a Fourier analysis, so trust your ears.</footer>
+
+  <script type="module" src="js/main.js"></script>
+</body>
+</html>
