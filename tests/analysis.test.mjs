@@ -84,3 +84,40 @@ test('"fast" detail resolves 120 ms alternating notes', () => {
   }
   assert.ok(correct / total >= 0.8, `${correct}/${total} notes correct`);
 });
+
+// --- realistic strummed guitar (tests/fixtures/songs.mjs) ------------------
+
+import { song, VOICINGS } from './fixtures/songs.mjs';
+
+test('strummed chords: no semitone ghosts beside the real notes', () => {
+  const { samples, rate, labels } = song(['C', 'G', 'Am', 'F'], { bass: false });
+  const r = analyze(samples, rate);
+  let ghosts = 0, frames = 0;
+  for (let f = 0; f < r.frameCount; f++) {
+    const t = f * r.frameDuration;
+    const label = labels.find((l) => t > l.start + 0.15 && t < l.end - 0.15);
+    if (!label) continue;
+    frames++;
+    const want = new Set(VOICINGS[label.name]);
+    for (let k = 0; k < r.topK; k++) {
+      const m = r.top[f * r.topK + k] + MIDI_MIN;
+      if (r.top[f * r.topK + k] >= 0 && !want.has(m) && (want.has(m - 1) || want.has(m + 1))) ghosts++;
+    }
+  }
+  assert.ok(ghosts / frames < 0.2, `${ghosts} ghosts in ${frames} frames`); // the old picker: ~1 per frame
+});
+
+test('auto tuning finds a recording 30 cents sharp', () => {
+  const { samples, rate } = song(['C', 'G'], { cents: 30 });
+  const r = analyze(samples, rate, { a4: 'auto' });
+  const want = 440 * 2 ** (30 / 1200);
+  assert.ok(Math.abs(r.a4 - want) < 1.5, `A4 ${r.a4}, want ${want.toFixed(1)}`);
+  const plain = analyze(samples, rate, { a4: 'auto' });
+  assert.equal(plain.a4, r.a4);
+});
+
+test('auto tuning stays at 440 for an in-tune recording', () => {
+  const { samples, rate } = song(['Am', 'F']);
+  const r = analyze(samples, rate, { a4: 'auto' });
+  assert.ok(Math.abs(r.a4 - 440) < 1.5, `A4 ${r.a4}`);
+});

@@ -144,7 +144,7 @@ input[type="text"], input[type="number"], select {
 
 .roll-layout {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 220px;
+  grid-template-columns: 180px minmax(0, 1fr) 220px;
   gap: 12px;
 }
 .roll {
@@ -169,6 +169,15 @@ input[type="text"], input[type="number"], select {
 .readout-notes .bar { grid-column: 1 / -1; height: 4px; border-radius: 2px; background: var(--border); overflow: hidden; }
 .readout-notes .bar span { display: block; height: 100%; background: var(--accent); }
 .readout-notes .empty { color: var(--muted); display: block; }
+.chord-window { display: flex; align-items: center; gap: 6px; font-size: 13px; margin: 6px 0 12px; }
+.chord-window input { flex: 1; min-width: 0; accent-color: var(--accent); }
+.chord-window output { min-width: 3.5em; text-align: right; font-variant-numeric: tabular-nums; }
+.chord-snap { display: flex; align-items: center; gap: 6px; font-size: 13px; margin: -4px 0 12px; }
+.chord-snap select { flex: 1; min-width: 0; }
+.chord-snap output { min-width: 3.5em; text-align: right; font-size: 12px; color: var(--muted, #8a8aa0); font-variant-numeric: tabular-nums; }
+.readout-notes.chords li { grid-template-columns: 1fr auto; }
+.readout-notes.chords .name { font-size: 20px; overflow-wrap: anywhere; }
+.swatch.chord { width: 16px; height: 10px; border-radius: 2px; background: rgba(110, 231, 255, 0.2); }
 .legend { font-size: 12px; margin-top: 16px; display: flex; flex-direction: column; gap: 6px; }
 .legend p { margin: 0; display: flex; align-items: center; gap: 6px; }
 .swatch { display: inline-block; flex: none; }
@@ -181,6 +190,27 @@ input[type="text"], input[type="number"], select {
 
 @media (max-width: 800px) {
   .yt-layout, .roll-layout { grid-template-columns: minmax(0, 1fr); }
+  .roll { order: -1; } /* roll first, then chord and note panels */
   .toolbar .hint { margin-left: 0; }
   .roll { height: 60vh; }
 }
+.h2-note { text-transform: none; letter-spacing: 0; font-weight: 400; margin-left: 4px; }
+
+/* Hand marks, Reset, selection */
+.swatch.important { width: 16px; height: 10px; border: 2px solid #ffc940; border-radius: 1px; background: #0c0c14; }
+.swatch.excluded { width: 16px; height: 10px; border: 1.5px dashed rgba(200, 200, 215, 0.7); border-radius: 1px; background: #0c0c14; }
+.swatch.selection { width: 16px; height: 10px; background: rgba(255, 255, 255, 0.18); border-left: 1px solid #fff; border-right: 1px solid #fff; }
+.mark-group { display: inline-flex; align-items: center; gap: 6px; }
+button.mark-mode[aria-pressed="true"] { background: var(--accent); color: var(--accent-text); border-color: transparent; font-weight: 600; }
+button.mark-mode#mark-important[aria-pressed="true"] { background: #ffc940; color: #1a1300; }
+button.danger { background: var(--danger); color: #fff; border-color: transparent; }
+.confirm { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; }
+.chord-selection { display: flex; align-items: center; gap: 6px; margin: 4px 0 8px; font-size: 13px; font-variant-numeric: tabular-nums; color: var(--text); }
+.chord-selection button { padding: 0 8px; line-height: 1.4; }
+.mark-menu { position: fixed; z-index: 20; min-width: 200px; padding: 4px; background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 6px; box-shadow: 0 6px 24px rgba(0, 0, 0, 0.5); }
+.mark-menu button { display: block; width: 100%; text-align: left; border: 0; background: transparent; padding: 6px 10px; border-radius: 4px; }
+.mark-menu button:hover, .mark-menu button:focus { background: color-mix(in srgb, var(--text) 10%, transparent); }
+.mark-menu .menu-title { font-size: 12px; color: var(--muted); padding: 4px 10px; }
+.mark-menu hr { border: 0; border-top: 1px solid var(--border); margin: 4px 0; }
+.readout-notes li.important .name { color: #e0a800; font-weight: 700; }
+.confirm[hidden], .chord-selection[hidden], .mark-menu[hidden] { display: none; }

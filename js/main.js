@@ -8,6 +8,9 @@ import { pickNotes, DEFAULT_DISPLAY } from './display.js';
 import { playTone } from './tone.js';
 import { SlowPlayer } from './slowplayer.js';
 import { encodeWav } from './wav.js';
+import { barPhase, chordEvidence, chordsAt, chordsInRange, decodeChords } from './chords.js';
+import { applyMarks, boxAt, boxesIn, markAt, rasterize } from './marks.js';
+import { gridFrames } from './beats.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -33,6 +36,13 @@ const state = {
   captureMode: null,  // 'embed' | 'tab' while capturing
   analyzing: false,
   lastFrame: -1,
+  result: null,
+  chordEvidence: null, // running chroma totals for chord guesses (from the listed notes)
+  chordRuns: [],       // the chord strip: [{ start, end, name }]
+  barPhase: 0,         // which detected beat (0-3) starts a bar
+  marks: [],           // hand marks: [{ midi, start, end, kind }] (marks.js), in seconds
+  mask: null,          // the marks per frame x note for the current analysis
+  selection: null,     // { a, z } frames picked with Shift+drag
 };
 
 // --- status ---------------------------------------------------------------
@@ -142,23 +152,86 @@ function applyDisplay() {
   updateReadout();
 }
 
+// Curve and Level change the listed notes, so the chords too. Slider
+// input comes faster than the strip can be rebuilt: once per frame.
+let chordsQueued = false;
+function queueChords() {
+  if (chordsQueued) return;
+  chordsQueued = true;
+  requestAnimationFrame(() => {
+    chordsQueued = false;
+    refreshChords();
+  });
+}
+
+// --- chords ---------------------------------------------------------------
+
+const chordWindow = () => Number($('chord-window').value);
+
+function showChordWindow() {
+  $('chord-window-value').textContent = `${+Number($('chord-window').value).toFixed(2)} s`;
+}
+
+// Rebuild the chord evidence (after a new analysis, or a Range, Curve,
+// Level or mark change), then the strip. It uses exactly the listed notes.
+const chordSnap = () => {
+  const v = $('chord-snap').value;
+  return v === 'off' || v === 'bar' ? v : Number(v);
+};
+
+function refreshChords() {
+  if (!state.result) return;
+  state.chordEvidence = chordEvidence(state.result, display, state.mask);
+  state.barPhase = barPhase(state.chordEvidence, state.result, state.result.beats);
+  roll.setBeats(state.result.beats, state.barPhase);
+  $('chord-tempo').textContent = state.result.bpm ? `≈ ${Math.round(state.result.bpm)} BPM` : '–';
+  refreshChordLane();
+}
+
+function refreshChordLane() {
+  if (!state.chordEvidence) return;
+  const r = state.result;
+  const grid = gridFrames(r.beats, chordSnap(), r.frameDuration, r.frameCount, state.barPhase);
+  state.chordRuns = decodeChords(state.chordEvidence, r, chordWindow(), grid).runs;
+  roll.setChords(state.chordRuns);
+  state.lastFrame = -1;
+  updateReadout();
+}
+
+$('chord-snap').addEventListener('change', refreshChordLane);
+$('chord-window').addEventListener('input', () => {
+  showChordWindow();
+  refreshChordLane();
+});
+showChordWindow();
+
 $('band-lo').addEventListener('change', () => {
   display.lo = Number($('band-lo').value);
   if (display.hi < display.lo) $('band-hi').value = display.hi = display.lo;
   applyDisplay();
+  refreshChords();
 });
 $('band-hi').addEventListener('change', () => {
   display.hi = Number($('band-hi').value);
   if (display.lo > display.hi) $('band-lo').value = display.lo = display.hi;
   applyDisplay();
+  refreshChords();
 });
 $('curve').addEventListener('input', () => {
   display.gamma = Number($('curve').value);
   applyDisplay();
+  queueChords();
 });
 $('level').addEventListener('input', () => {
   display.shift = Number($('level').value);
   applyDisplay();
+  queueChords();
+});
+$('reset-display').addEventListener('click', () => {
+  $('curve').value = display.gamma = DEFAULT_DISPLAY.gamma;
+  $('level').value = display.shift = DEFAULT_DISPLAY.shift;
+  applyDisplay();
+  refreshChords();
 });
 $('outlines').addEventListener('change', (e) => {
   display.outlines = e.target.checked;
@@ -180,7 +253,7 @@ function runAnalysis() {
   worker?.terminate();
   worker = new Worker(new URL('./analysis-worker.js', import.meta.url), { type: 'module' });
   state.analyzing = true;
-  const a4 = Number($('a4').value) || 440;
+  const a4 = $('a4-auto').checked ? 'auto' : (Number($('a4').value) || 440);
   const detail = $('detail').value;
   const wantVocals = $('remove-vocals').checked;
   const remove = { drums: $('remove-drums').checked, vocals: wantVocals && !!source.right };
@@ -201,8 +274,12 @@ function runAnalysis() {
       worker.terminate();
       worker = null;
       state.result = msg.result;
+      if (a4 === 'auto') $('a4').value = msg.result.a4; // setting it from code doesn't re-analyse
       const map = state.timeMap;
       roll.setData(msg.result, (t) => map.toVideo(t));
+      state.selection = null;
+      showSelection();
+      applyMarksChange();
       state.lastFrame = -1;
       updateReadout();
       const secs = msg.result.frameCount * msg.result.frameDuration;
@@ -213,6 +290,7 @@ function runAnalysis() {
       if (removed.length && state.native === ytAdapter) {
         notes.push('The embedded video still plays the full mix; speeds below 0.25× play the filtered audio.');
       }
+      if (a4 === 'auto' && Math.abs(msg.result.a4 - 440) >= 0.5) notes.push(`Detected tuning: A4 = ${msg.result.a4} Hz.`);
       notes.push(`Analyzed ${formatTime(secs)} of audio. Scroll through the roll, and click anywhere to jump there.`);
       setStatus(notes.join(' '));
       roll.canvas.focus({ preventScroll: true });
@@ -239,6 +317,7 @@ function runAnalysis() {
 // A freshly loaded file or recording.
 function setSource(source) {
   state.source = source;
+  state.marks = [];
   state.played = source;
   const mono = !source.right;
   $('remove-vocals').disabled = mono;
@@ -302,11 +381,12 @@ function updateReadout() {
   const list = $('readout-notes');
   list.replaceChildren();
   // The loudest note in the band is 100%; the others are a share of it.
-  for (const { midi, rel } of pickNotes(r, f, display)) {
+  for (const { midi, rel, important } of pickNotes(r, f, display, state.mask)) {
     const pct = `${Math.round(rel * 100)}%`;
     const li = document.createElement('li');
     li.innerHTML = `<span class="name"></span><span class="freq"></span><span class="pct"></span><span class="bar"><span></span></span>`;
     li.querySelector('.name').textContent = midiToName(midi);
+    li.classList.toggle('important', important);
     li.querySelector('.freq').textContent = `${midiToFreq(midi, a4).toFixed(1)} Hz`;
     li.querySelector('.pct').textContent = pct;
     li.querySelector('.bar span').style.width = pct;
@@ -316,6 +396,35 @@ function updateReadout() {
     const li = document.createElement('li');
     const full = display.lo === MIDI_MIN && display.hi === MIDI_MAX;
     li.innerHTML = `<span class="empty">No clear notes ${full ? 'here' : 'in this range'}</span>`;
+    list.appendChild(li);
+  }
+  updateChordList(f);
+}
+
+function updateChordList(f) {
+  const list = $('chord-list');
+  list.replaceChildren();
+  const sel = state.selection;
+  let chords = [];
+  if (state.chordEvidence && sel) {
+    chords = chordsInRange(state.chordEvidence, state.result, sel.a, sel.z, 5);
+  } else if (state.chordEvidence) {
+    // The strip's chord at this frame leads, so the panel and strip agree.
+    const run = state.chordRuns.find((x) => f >= x.start && f <= x.end);
+    chords = chordsAt(state.chordEvidence, state.result, f, chordWindow(), 5, run?.name ?? null);
+  }
+  for (const { name, prob } of chords) {
+    const pct = `${Math.round(prob * 100)}%`;
+    const li = document.createElement('li');
+    li.innerHTML = `<span class="name"></span><span class="pct"></span><span class="bar"><span></span></span>`;
+    li.querySelector('.name').textContent = name;
+    li.querySelector('.pct').textContent = pct;
+    li.querySelector('.bar span').style.width = pct;
+    list.appendChild(li);
+  }
+  if (!chords.length) {
+    const li = document.createElement('li');
+    li.innerHTML = `<span class="empty">No clear chord ${sel ? 'in the selection' : 'here'}</span>`;
     list.appendChild(li);
   }
 }
@@ -518,7 +627,12 @@ $('detail').addEventListener('change', () => {
   if (state.source && !state.analyzing) runAnalysis();
 });
 
+// Typing a tuning turns Auto off; ticking Auto goes back to detecting it.
 $('a4').addEventListener('change', () => {
+  $('a4-auto').checked = false;
+  if (state.source && !state.analyzing) runAnalysis();
+});
+$('a4-auto').addEventListener('change', () => {
   if (state.source && !state.analyzing) runAnalysis();
 });
 
@@ -529,9 +643,156 @@ for (const id of ['remove-drums', 'remove-vocals']) {
   $(id).addEventListener('change', () => { if (state.source) runAnalysis(); });
 }
 
+// --- selection ------------------------------------------------------------
+
+function showSelection() {
+  const sel = state.selection;
+  const r = state.result;
+  $('chord-selection').hidden = !sel;
+  if (sel && r) {
+    const fd = r.frameDuration;
+    const t0 = (sel.a - 0.5) * fd, t1 = (sel.z + 0.5) * fd;
+    const label = `${formatTime(state.timeMap.toVideo(Math.max(0, t0)))}–${formatTime(state.timeMap.toVideo(t1))}`;
+    $('chord-selection-text').textContent = `Selection ${label} (${(t1 - Math.max(0, t0)).toFixed(1)} s)`;
+  }
+  state.lastFrame = -1;
+  updateReadout();
+}
+
+function setSelection(sel) {
+  state.selection = sel;
+  roll.setSelection(sel);
+  showSelection();
+}
+
+roll.onSelect = (sel) => {
+  state.selection = sel;
+  showSelection();
+};
+$('clear-selection').addEventListener('click', () => setSelection(null));
+
+// --- hand marks (exclude / important) ---------------------------------------
+
+// After any change to state.marks: rebuild the mask, the boxes and the chords.
+function applyMarksChange() {
+  const r = state.result;
+  state.mask = r ? rasterize(state.marks, r) : null;
+  roll.setMarks(state.mask);
+  refreshChords();
+  const n = state.marks.length;
+  $('clear-marks').textContent = n ? `Clear marks (${n})` : 'Clear marks';
+  $('clear-marks').disabled = !n;
+  if (!n) hideClearConfirm();
+}
+
+function markBoxes(boxes, kind, opts) {
+  if (!state.result || !boxes.length) return;
+  state.marks = applyMarks(state.marks, state.result, boxes, kind, opts);
+  applyMarksChange();
+}
+
+roll.onMark = ({ kind, f0, f1, n0, n1, click }) => {
+  const r = state.result;
+  if (!r) return;
+  const boxes = click ? [boxAt(r, f0, n0)].filter(Boolean) : boxesIn(r, f0, f1, n0, n1);
+  markBoxes(boxes, kind, { toggle: true });
+};
+
+const markModes = { exclude: $('mark-exclude'), important: $('mark-important') };
+function setMarkMode(mode) {
+  roll.setMarkMode(mode);
+  for (const [m, btn] of Object.entries(markModes)) btn.setAttribute('aria-pressed', String(m === mode));
+}
+for (const [m, btn] of Object.entries(markModes)) {
+  btn.addEventListener('click', () => setMarkMode(roll.markMode === m ? null : m));
+}
+
+// Clear marks asks first, inline (no browser dialog).
+function hideClearConfirm() {
+  $('clear-marks-confirm').hidden = true;
+  $('clear-marks').hidden = false;
+}
+$('clear-marks').addEventListener('click', () => {
+  const n = state.marks.length;
+  $('clear-marks-question').textContent = `Clear ${n} mark${n === 1 ? '' : 's'}?`;
+  $('clear-marks').hidden = true;
+  $('clear-marks-confirm').hidden = false;
+  $('clear-marks-no').focus();
+});
+$('clear-marks-no').addEventListener('click', hideClearConfirm);
+$('clear-marks-yes').addEventListener('click', () => {
+  state.marks = [];
+  hideClearConfirm();
+  applyMarksChange();
+});
+
+// Right-click menu on a note.
+const menu = $('mark-menu');
+function closeMenu() { menu.hidden = true; }
+
+roll.onContextMenu = ({ frame, note, clientX, clientY }) => {
+  const r = state.result;
+  if (!r) return;
+  const box = boxAt(r, frame, note);
+  const sel = state.selection;
+  const inSel = sel && frame >= sel.a && frame <= sel.z;
+  const name = midiToName(r.midiMin + note);
+  const items = [];
+  if (box) {
+    const kind = markAt(state.marks, r, frame, note);
+    const when = formatTime(state.timeMap.toVideo(box.start * r.frameDuration));
+    items.push({ title: `${name} at ${when}` });
+    if (kind !== 'exclude') items.push({ label: 'Exclude this note', run: () => markBoxes([box], 'exclude') });
+    if (kind !== 'important') items.push({ label: 'Mark this note important', run: () => markBoxes([box], 'important') });
+    if (kind) items.push({ label: 'Clear its mark', run: () => markBoxes([box], null) });
+  }
+  if (inSel) {
+    const boxes = boxesIn(r, sel.a, sel.z, note, note);
+    if (boxes.length) {
+      if (items.length) items.push({ separator: true });
+      items.push({ title: `Every ${name} in the selection (${boxes.length})` });
+      items.push({ label: 'Exclude them', run: () => markBoxes(boxes, 'exclude') });
+      items.push({ label: 'Mark them important', run: () => markBoxes(boxes, 'important') });
+      items.push({ label: 'Clear their marks', run: () => markBoxes(boxes, null) });
+    }
+  }
+  if (!items.length) items.push({ title: `No detected ${name} here` });
+  menu.replaceChildren();
+  for (const it of items) {
+    if (it.separator) { menu.appendChild(document.createElement('hr')); continue; }
+    if (it.title) {
+      const t = document.createElement('div');
+      t.className = 'menu-title';
+      t.textContent = it.title;
+      menu.appendChild(t);
+      continue;
+    }
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.setAttribute('role', 'menuitem');
+    b.textContent = it.label;
+    b.addEventListener('click', () => { closeMenu(); it.run(); });
+    menu.appendChild(b);
+  }
+  menu.hidden = false;
+  const { width, height } = menu.getBoundingClientRect();
+  menu.style.left = `${Math.min(clientX, window.innerWidth - width - 4)}px`;
+  menu.style.top = `${Math.min(clientY, window.innerHeight - height - 4)}px`;
+  menu.querySelector('button')?.focus();
+};
+document.addEventListener('pointerdown', (e) => { if (!menu.hidden && !menu.contains(e.target)) closeMenu(); });
+window.addEventListener('blur', closeMenu);
+window.addEventListener('scroll', closeMenu, true);
+
 // --- keyboard -------------------------------------------------------------
 
 document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    if (!menu.hidden) closeMenu();
+    else if (state.selection) setSelection(null);
+    else if (roll.markMode) setMarkMode(null);
+    return;
+  }
   if (e.target.closest?.('input, select, textarea')) return;
   const r = state.result;
   if (!r) return;

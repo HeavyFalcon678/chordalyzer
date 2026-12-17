@@ -3,10 +3,13 @@
 
 import { midiToName, isSharp } from './notes.js';
 import { pickNotes, DEFAULT_DISPLAY } from './display.js';
+import { isPick } from './marks.js';
 
 const KEY_W = 52;
 const RULER_H = 20;
 const OVERVIEW_H = 36;
+const CHORD_H = 18;
+const ROWS_TOP = RULER_H + CHORD_H; // note rows start below the ruler and chord lane
 const GAP = 6;
 const OPEN_STRINGS = new Set([40, 45, 50, 55, 59, 64]); // E2 A2 D3 G3 B3 E4
 const LEVEL_RANGE = 0.3;   // Level slider at +/-1 shifts colours by 30% of the scale (~13 dB)
@@ -63,6 +66,16 @@ export class PianoRoll {
     this.onCursor = null;    // (frame) => void
     this.onKeyClick = null;  // (midi) => void
     this.pressed = null;     // note index flashed after a key click
+    this.chords = [];        // [{ start, end, name }] chord lane runs
+    this.beats = null;       // beat times in seconds, for ticks on the chord lane
+    this.barPhase = 0;
+    this.mask = null;        // hand marks per frame x note (marks.js rasterize), or null
+    this.selection = null;   // { a, z } frames, inclusive
+    this.markMode = null;    // 'exclude' | 'important' | null: what a plain click/drag marks
+    this.markRect = null;    // { f0, f1, n0, n1 } while dragging out marks
+    this.onSelect = null;    // ({a, z} | null) => void
+    this.onMark = null;      // ({ kind, f0, f1, n0, n1 }) => void
+    this.onContextMenu = null; // ({ frame, note, clientX, clientY }) => void
     this.setDisplay(DEFAULT_DISPLAY);
 
     this.heat = document.createElement('canvas');
@@ -76,6 +89,9 @@ export class PianoRoll {
   setData(data, timeLabel = (t) => t) {
     this.data = data;
     this.timeLabel = timeLabel;
+    this.chords = [];
+    this.beats = null;
+    this.selection = null;
     this.cursor = 0;
     this.viewStart = 0;
     const secondsVisible = Math.min(15, data.frameCount * data.frameDuration);
@@ -106,8 +122,28 @@ export class PianoRoll {
     const d = this.data;
     this.shown = new Float32Array(d.frameCount * d.noteCount);
     for (let f = 0; f < d.frameCount; f++) {
-      for (const p of pickNotes(d, f, this.display)) this.shown[f * d.noteCount + p.n] = p.rel;
+      for (const p of pickNotes(d, f, this.display, this.mask)) this.shown[f * d.noteCount + p.n] = p.rel;
     }
+  }
+
+  // Hand marks changed (mask from marks.js rasterize, or null).
+  setMarks(mask) {
+    this.mask = mask;
+    if (this.data) {
+      this.computeShown();
+      this.buildOverview();
+    }
+    this.draw();
+  }
+
+  setSelection(sel) {
+    this.selection = sel;
+    this.draw();
+  }
+
+  setMarkMode(mode) {
+    this.markMode = mode;
+    this.canvas.style.cursor = mode ? 'crosshair' : '';
   }
 
   clear() {
@@ -116,14 +152,14 @@ export class PianoRoll {
   }
 
   get rollW() { return Math.max(1, this.width - KEY_W); }
-  get rollH() { return Math.max(1, this.height - RULER_H - OVERVIEW_H - GAP); }
+  get rollH() { return Math.max(1, this.height - ROWS_TOP - OVERVIEW_H - GAP); }
   get visibleFrames() { return this.rollW * this.framesPerPx; }
 
   frameToX(f) { return KEY_W + (f - this.viewStart) / this.framesPerPx; }
   xToFrame(x) { return this.viewStart + (x - KEY_W) * this.framesPerPx; }
   rowH() { return this.rollH / this.data.noteCount; }
-  noteToY(n) { return RULER_H + (this.data.noteCount - 1 - n) * this.rowH(); }
-  yToNote(y) { return this.data.noteCount - 1 - Math.floor((y - RULER_H) / this.rowH()); }
+  noteToY(n) { return ROWS_TOP + (this.data.noteCount - 1 - n) * this.rowH(); }
+  yToNote(y) { return this.data.noteCount - 1 - Math.floor((y - ROWS_TOP) / this.rowH()); }
 
   resize() {
     const rect = this.container.getBoundingClientRect();
@@ -179,6 +215,18 @@ export class PianoRoll {
     }
     this.onCursor?.(this.cursor);
     if (seek) this.onSeek?.(this.cursor * this.data.frameDuration);
+    this.draw();
+  }
+
+  setChords(runs) {
+    this.chords = runs ?? [];
+    this.draw();
+  }
+
+  // Beat times (seconds) and which beat starts a bar, for ticks on the chord strip.
+  setBeats(beats, barPhase = 0) {
+    this.beats = beats ?? null;
+    this.barPhase = barPhase;
     this.draw();
   }
 
@@ -251,6 +299,7 @@ export class PianoRoll {
     this.renderKeys();
     this.renderBand();
     this.renderRuler();
+    this.renderChordLane();
     this.renderMarkers();
     this.renderOverview();
   }
@@ -267,7 +316,7 @@ export class PianoRoll {
     this.paintColumns(img, this.viewStart, this.framesPerPx / this.dpr);
     hctx.putImageData(img, 0, 0);
     this.ctx.imageSmoothingEnabled = false;
-    this.ctx.drawImage(this.heat, KEY_W, RULER_H, this.rollW, this.rollH);
+    this.ctx.drawImage(this.heat, KEY_W, ROWS_TOP, this.rollW, this.rollH);
   }
 
   renderGrid() {
@@ -286,29 +335,57 @@ export class PianoRoll {
   }
 
   // Outline the notes the readout would list, so the two always agree.
+  // Important notes are gold; excluded ones get a dim dashed box so they
+  // can still be seen (and unmarked).
   renderTopNotes() {
-    const { ctx, data: d } = this;
-    if (!this.display.outlines) return;
+    const { ctx, data: d, mask } = this;
     const rh = this.rowH();
     const f0 = Math.max(0, Math.floor(this.viewStart));
     const f1 = Math.min(d.frameCount, Math.ceil(this.viewStart + this.visibleFrames) + 1);
+    const N = d.noteCount;
+    // 0 none, 1 shown, 2 shown + important, 3 excluded (and a pick).
+    const kindAt = (f, n) => {
+      if (f >= f1) return 0;
+      const m = mask ? mask[f * N + n] : 0;
+      if (m < 0) return isPick(d, f, n) ? 3 : 0;
+      if (!(this.shown[f * N + n] > 0)) return 0;
+      return m > 0 ? 2 : 1;
+    };
 
     ctx.lineWidth = 1.5;
-    for (let n = 0; n < d.noteCount; n++) {
+    for (let n = 0; n < N; n++) {
       const y = this.noteToY(n);
-      let runStart = -1;
-      let runRel = 0;
+      let runStart = -1, runKind = 0, runRel = 0;
       for (let f = f0; f <= f1; f++) {
-        const r = f < f1 ? this.shown[f * d.noteCount + n] : 0;
-        if (r > 0) {
-          if (runStart < 0) { runStart = f; runRel = r; } else runRel = Math.max(runRel, r);
-        } else if (runStart >= 0) {
+        const k = kindAt(f, n);
+        if (k === runKind && k) {
+          runRel = Math.max(runRel, this.shown[f * N + n]);
+          continue;
+        }
+        if (runKind && (runKind !== 1 || this.display.outlines)) {
           const x0 = this.frameToX(runStart - 0.5);
           const x1 = this.frameToX(f - 0.5);
-          ctx.strokeStyle = `rgba(110, 231, 255, ${0.35 + 0.65 * runRel})`;
-          ctx.strokeRect(Math.max(KEY_W, x0) + 0.5, y + 0.5, Math.max(1, x1 - x0 - 1), Math.max(1, rh - 1));
-          runStart = -1;
+          const bx = Math.max(KEY_W, x0) + 0.5, bw = Math.max(1, x1 - x0 - 1), bh = Math.max(1, rh - 1);
+          if (runKind === 3) {
+            ctx.setLineDash([3, 3]);
+            ctx.strokeStyle = 'rgba(200, 200, 215, 0.55)';
+            ctx.strokeRect(bx, y + 0.5, bw, bh);
+            ctx.setLineDash([]);
+            ctx.fillStyle = 'rgba(12, 12, 20, 0.55)';
+            ctx.fillRect(bx, y + 0.5, bw, bh);
+          } else if (runKind === 2) {
+            ctx.strokeStyle = '#ffc940';
+            ctx.lineWidth = 2;
+            ctx.strokeRect(bx, y + 0.5, bw, bh);
+            ctx.lineWidth = 1.5;
+          } else {
+            ctx.strokeStyle = `rgba(110, 231, 255, ${0.35 + 0.65 * runRel})`;
+            ctx.strokeRect(bx, y + 0.5, bw, bh);
+          }
         }
+        runKind = k;
+        runStart = f;
+        runRel = k ? this.shown[f * N + n] : 0;
       }
     }
   }
@@ -344,15 +421,15 @@ export class PianoRoll {
     const { lo, hi } = this.display;
     const top = this.noteToY(Math.min(d.noteCount - 1, hi - d.midiMin)); // y of highest in-band row
     const bottom = this.noteToY(Math.max(0, lo - d.midiMin)) + this.rowH();
-    const rollBottom = RULER_H + this.rollH;
+    const rollBottom = ROWS_TOP + this.rollH;
     ctx.fillStyle = 'rgba(8, 8, 14, 0.72)';
-    if (top > RULER_H) ctx.fillRect(0, RULER_H, this.width, top - RULER_H);
+    if (top > ROWS_TOP) ctx.fillRect(0, ROWS_TOP, this.width, top - ROWS_TOP);
     if (bottom < rollBottom) ctx.fillRect(0, bottom, this.width, rollBottom - bottom);
-    if (top > RULER_H || bottom < rollBottom) {
+    if (top > ROWS_TOP || bottom < rollBottom) {
       ctx.strokeStyle = 'rgba(110, 231, 255, 0.5)';
       ctx.lineWidth = 1;
       ctx.beginPath();
-      if (top > RULER_H) { ctx.moveTo(0, Math.round(top) + 0.5); ctx.lineTo(this.width, Math.round(top) + 0.5); }
+      if (top > ROWS_TOP) { ctx.moveTo(0, Math.round(top) + 0.5); ctx.lineTo(this.width, Math.round(top) + 0.5); }
       if (bottom < rollBottom) { ctx.moveTo(0, Math.round(bottom) - 0.5); ctx.lineTo(this.width, Math.round(bottom) - 0.5); }
       ctx.stroke();
     }
@@ -382,16 +459,94 @@ export class PianoRoll {
     }
   }
 
+  // Best chord over time, between the ruler and the note rows.
+  renderChordLane() {
+    const { ctx } = this;
+    const y = RULER_H;
+    ctx.fillStyle = '#101018';
+    ctx.fillRect(0, y, this.width, CHORD_H);
+    ctx.fillStyle = '#8a8aa0';
+    ctx.font = '10px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('chord', (KEY_W - 2) / 2, y + CHORD_H / 2);
+
+    const v0 = this.viewStart - 1;
+    const v1 = this.viewStart + this.visibleFrames + 1;
+    ctx.font = '600 11px system-ui, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(KEY_W, y, this.width - KEY_W, CHORD_H);
+    ctx.clip();
+    // Beat ticks, brighter on bar starts (when beats are far enough apart to read).
+    const fd = this.data?.frameDuration;
+    if (this.beats && fd && this.beats.length > 1) {
+      const gap = (this.beats[1] - this.beats[0]) / fd / this.framesPerPx;
+      if (gap >= 4) {
+        for (let i = 0; i < this.beats.length; i++) {
+          const f = this.beats[i] / fd;
+          if (f < v0 || f > v1) continue;
+          const x = Math.round(this.frameToX(f)) + 0.5;
+          const bar = (((i - this.barPhase) % 4) + 4) % 4 === 0;
+          ctx.fillStyle = bar ? 'rgba(230, 249, 255, 0.6)' : 'rgba(230, 249, 255, 0.32)';
+          ctx.fillRect(x - 0.5, bar ? y : y + CHORD_H - 5, 1, bar ? CHORD_H : 5);
+        }
+      }
+    }
+    for (const run of this.chords) {
+      if (run.end < v0 || run.start > v1) continue;
+      const x0 = this.frameToX(run.start - 0.5);
+      const x1 = this.frameToX(run.end + 0.5);
+      ctx.fillStyle = 'rgba(110, 231, 255, 0.16)';
+      ctx.fillRect(x0 + 1, y + 2, Math.max(1, x1 - x0 - 2), CHORD_H - 4);
+      // Keep the name in view when the run starts off-screen.
+      const tx = Math.max(x0, KEY_W) + 4;
+      const room = x1 - tx - 2;
+      // Never clip a name (C/E cut to "C" would mislead): drop the bass
+      // note if the whole name doesn't fit, or skip the label.
+      const label = [run.name, run.name.split('/')[0]].find((s) => ctx.measureText(s).width <= room);
+      if (!label) continue;
+      ctx.fillStyle = '#e6f9ff';
+      ctx.fillText(label, tx, y + CHORD_H / 2);
+    }
+    ctx.restore();
+  }
+
   renderMarkers() {
     const { ctx, data: d } = this;
-    const bottom = RULER_H + this.rollH;
+    const bottom = ROWS_TOP + this.rollH;
+
+    if (this.selection) {
+      const x0 = Math.max(KEY_W, this.frameToX(this.selection.a - 0.5));
+      const x1 = Math.min(this.width, this.frameToX(this.selection.z + 0.5));
+      if (x1 > x0) {
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.10)';
+        ctx.fillRect(x0, RULER_H, x1 - x0, bottom - RULER_H);
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.7)';
+        ctx.fillRect(Math.round(x0), RULER_H, 1, bottom - RULER_H);
+        ctx.fillRect(Math.round(x1) - 1, RULER_H, 1, bottom - RULER_H);
+      }
+    }
+
+    if (this.markRect) {
+      const { f0, f1, n0, n1, kind } = this.markRect;
+      const x0 = this.frameToX(Math.min(f0, f1) - 0.5), x1 = this.frameToX(Math.max(f0, f1) + 0.5);
+      const y0 = this.noteToY(Math.max(n0, n1)), y1 = this.noteToY(Math.min(n0, n1)) + this.rowH();
+      ctx.fillStyle = kind === 'exclude' ? 'rgba(200, 200, 215, 0.15)' : 'rgba(255, 201, 64, 0.15)';
+      ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+      ctx.strokeStyle = kind === 'exclude' ? 'rgba(200, 200, 215, 0.8)' : '#ffc940';
+      ctx.setLineDash([4, 3]);
+      ctx.strokeRect(x0 + 0.5, y0 + 0.5, x1 - x0 - 1, y1 - y0 - 1);
+      ctx.setLineDash([]);
+    }
 
     if (this.cursor != null) {
       const x0 = this.frameToX(this.cursor - 0.5);
       const x1 = this.frameToX(this.cursor + 0.5);
       if (x1 >= KEY_W && x0 <= this.width) {
         ctx.fillStyle = 'rgba(255, 214, 10, 0.18)';
-        ctx.fillRect(Math.max(KEY_W, x0), RULER_H, Math.max(2, x1 - x0), this.rollH);
+        ctx.fillRect(Math.max(KEY_W, x0), RULER_H, Math.max(2, x1 - x0), bottom - RULER_H);
         ctx.strokeStyle = '#ffd60a';
         ctx.setLineDash([4, 3]);
         ctx.beginPath();
@@ -423,7 +578,7 @@ export class PianoRoll {
       const tw = ctx.measureText(label).width + 12;
       let x = this.frameToX(frame) + 12;
       if (x + tw > this.width) x -= tw + 24;
-      const y = Math.max(RULER_H + 2, this.noteToY(note) - 22);
+      const y = Math.max(ROWS_TOP + 2, this.noteToY(note) - 22);
       ctx.fillStyle = 'rgba(0,0,0,0.75)';
       ctx.fillRect(x, y, tw, 20);
       ctx.fillStyle = '#fff';
@@ -472,7 +627,7 @@ export class PianoRoll {
       return { x: e.clientX - r.left, y: e.clientY - r.top };
     };
     const inOverview = (y) => y >= this.height - OVERVIEW_H;
-    const inRows = (y) => y > RULER_H && y < RULER_H + this.rollH;
+    const inRows = (y) => y > ROWS_TOP && y < ROWS_TOP + this.rollH;
     const onKeys = (p) => p.x < KEY_W && inRows(p.y);
     const centerOnOverview = (x) => {
       const scale = this.rollW / this.data.frameCount;
@@ -495,8 +650,14 @@ export class PianoRoll {
       }
     }, { passive: false });
 
+    const inLane = (y) => y >= RULER_H && y < ROWS_TOP;
+    const frameAt = (x) => Math.max(0, Math.min(this.data.frameCount - 1, Math.round(this.xToFrame(x))));
+    const noteAt = (y) => Math.max(0, Math.min(this.data.noteCount - 1, this.yToNote(y)));
+    // Alt marks "exclude", Ctrl/Cmd "important"; otherwise the mark mode, if on.
+    const markKind = (e) => (e.altKey ? 'exclude' : e.ctrlKey || e.metaKey ? 'important' : this.markMode);
+
     c.addEventListener('pointerdown', (e) => {
-      if (!this.data) return;
+      if (!this.data || e.button !== 0) return;
       const p = pos(e);
       if (onKeys(p)) {
         const n = this.yToNote(p.y);
@@ -509,9 +670,16 @@ export class PianoRoll {
         return;
       }
       c.setPointerCapture(e.pointerId);
+      const kind = markKind(e);
       if (inOverview(p.y)) {
         drag = { mode: 'overview' };
         centerOnOverview(p.x);
+      } else if (p.x > KEY_W && e.shiftKey && (inRows(p.y) || inLane(p.y))) {
+        drag = { mode: 'select', anchor: frameAt(p.x), x: p.x, moved: false };
+      } else if (p.x > KEY_W && kind && inRows(p.y)) {
+        const f = frameAt(p.x), n = noteAt(p.y);
+        drag = { mode: 'mark', kind, x: p.x, y: p.y, moved: false };
+        this.markRect = { f0: f, f1: f, n0: n, n1: n, kind };
       } else {
         drag = { mode: 'roll', x: p.x, y: p.y, start: this.viewStart, moved: false };
       }
@@ -524,12 +692,18 @@ export class PianoRoll {
         centerOnOverview(p.x);
         return;
       }
-      if (drag?.mode === 'roll') {
-        if (Math.abs(p.x - drag.x) > 4) drag.moved = true;
-        if (drag.moved) {
-          this.viewStart = drag.start - (p.x - drag.x) * this.framesPerPx;
-          this.clampView();
-        }
+      if (drag && Math.abs(p.x - drag.x) > 4) drag.moved = true;
+      if (drag?.mode === 'mark' && Math.abs(p.y - drag.y) > 4) drag.moved = true;
+      if (drag?.mode === 'roll' && drag.moved) {
+        this.viewStart = drag.start - (p.x - drag.x) * this.framesPerPx;
+        this.clampView();
+      } else if (drag?.mode === 'select' && drag.moved) {
+        const f = frameAt(p.x);
+        this.selection = { a: Math.min(drag.anchor, f), z: Math.max(drag.anchor, f) };
+        this.onSelect?.(this.selection);
+      } else if (drag?.mode === 'mark') {
+        this.markRect.f1 = frameAt(p.x);
+        this.markRect.n1 = noteAt(p.y);
       }
       if (p.x > KEY_W && inRows(p.y)) {
         this.hover = { frame: Math.round(this.xToFrame(p.x)), note: this.yToNote(p.y) };
@@ -538,16 +712,41 @@ export class PianoRoll {
       } else {
         this.hover = null;
       }
-      c.style.cursor = this.hover?.frame === null ? 'pointer' : '';
+      const marking = !drag && p.x > KEY_W && inRows(p.y) && markKind(e);
+      c.style.cursor = this.hover?.frame === null ? 'pointer' : marking ? 'crosshair' : '';
       this.draw();
     });
 
     c.addEventListener('pointerup', (e) => {
-      if (drag?.mode === 'roll' && !drag.moved) {
-        const p = pos(e);
-        if (p.x > KEY_W) this.setCursor(this.xToFrame(p.x));
+      const p = pos(e);
+      if (drag?.mode === 'roll' && !drag.moved && p.x > KEY_W) {
+        // A plain click clears any selection; on the chord strip it selects that chord.
+        const f = this.xToFrame(p.x);
+        const run = inLane(p.y) ? this.chords.find((r) => f >= r.start - 0.5 && f <= r.end + 0.5) : null;
+        this.selection = run ? { a: run.start, z: run.end } : null;
+        this.onSelect?.(this.selection);
+        this.setCursor(f);
+      } else if (drag?.mode === 'select' && !drag.moved) {
+        this.selection = null;
+        this.onSelect?.(null);
+        this.setCursor(this.xToFrame(p.x));
+      } else if (drag?.mode === 'mark') {
+        const r = this.markRect;
+        this.markRect = null;
+        this.onMark?.({ ...r, click: !drag.moved });
       }
       drag = null;
+      this.draw();
+    });
+
+    c.addEventListener('contextmenu', (e) => {
+      if (!this.data) return;
+      const p = pos(e);
+      if (p.x <= KEY_W || !inRows(p.y)) return;
+      e.preventDefault();
+      // On a Mac, Ctrl+click also fires this; there it marks important instead.
+      if (e.ctrlKey && e.button === 0) return;
+      this.onContextMenu?.({ frame: frameAt(p.x), note: noteAt(p.y), clientX: e.clientX, clientY: e.clientY });
     });
 
     c.addEventListener('pointerleave', () => {

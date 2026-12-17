@@ -84,11 +84,12 @@
           <label class="check" title="Removes whatever is mixed dead centre: usually the singer, but also often the bass, kick and snare."><input id="remove-vocals" type="checkbox"> Vocals</label>
         </span>
         <label>A4 tuning
-          <input id="a4" type="number" min="400" max="480" step="0.5" value="440"> Hz
+          <input id="a4" type="number" min="400" max="480" step="0.1" value="440"> Hz
         </label>
+        <label class="check" title="Detect the recording's tuning (many aren't exactly 440 Hz). Typing a value turns this off."><input id="a4-auto" type="checkbox" checked> Auto</label>
         <label title="Linear shows quiet notes too; curved darkens them and lists only the strongest">Curve
           <small class="muted">linear</small>
-          <input id="curve" type="range" min="1" max="5" step="0.1" value="2">
+          <input id="curve" type="range" min="1" max="5" step="0.1" value="1.5">
           <small class="muted">curved</small>
         </label>
         <label title="Shift everything up (brighter, more quiet notes listed) or down (darker, fewer)">Level
@@ -96,12 +97,41 @@
           <input id="level" type="range" min="-1" max="1" step="0.05" value="0">
           <small class="muted">up</small>
         </label>
+        <button id="reset-display" type="button" title="Put Curve and Level back to their defaults">Reset</button>
+        <span class="mark-group" title="Mark detected notes by hand. Click a note box to toggle it, or drag a rectangle over many. Alt+click/drag excludes and Ctrl+click/drag marks important at any time; right-click a note for a menu.">Mark
+          <button id="mark-exclude" type="button" class="mark-mode" aria-pressed="false" title="Clicks and drags exclude notes: they're left out of the list and the chords">Exclude</button>
+          <button id="mark-important" type="button" class="mark-mode" aria-pressed="false" title="Clicks and drags mark notes important: always listed, and they count 3x in the chords">Important</button>
+          <span id="clear-marks-wrap">
+            <button id="clear-marks" type="button" disabled>Clear marks</button>
+            <span id="clear-marks-confirm" class="confirm" hidden><span id="clear-marks-question"></span> <button id="clear-marks-yes" type="button" class="danger">Yes</button> <button id="clear-marks-no" type="button">No</button></span>
+          </span>
+        </span>
         <label class="check" title="Blue boxes around the detected notes"><input id="outlines" type="checkbox" checked> Outlines</label>
         <label class="check" title="Fade the colour of everything that isn't a detected note, such as overtones"><input id="detected-only" type="checkbox"> Detected notes only</label>
         <label class="check"><input id="follow" type="checkbox" checked> Follow playback</label>
-        <span class="hint muted">Wheel to scroll · Ctrl+wheel to zoom · click to seek · click a key to hear it · Space to play/pause · ←/→ to step · [ / ] for speed</span>
+        <span class="hint muted">Wheel to scroll · Ctrl+wheel to zoom · click to seek · Shift+drag to select · Alt/Ctrl+click to mark · right-click a note for marks · click a key to hear it · Space to play/pause · ←/→ to step · [ / ] for speed · Esc clears</span>
       </div>
       <div class="roll-layout">
+        <aside id="chord-panel" class="readout chord-panel">
+          <h2>Chord <span class="h2-note">likelihood</span></h2>
+          <p id="chord-selection" class="chord-selection" hidden><span id="chord-selection-text"></span> <button id="clear-selection" type="button" title="Clear the selection (Esc)" aria-label="Clear the selection">×</button></p>
+          <label class="chord-window" title="How much time around each moment counts. Longer smooths over passing notes; shorter follows quick changes.">Window
+            <input id="chord-window" type="range" min="0.25" max="4" step="0.25" value="0.5">
+            <output id="chord-window-value">0.5 s</output>
+          </label>
+          <label class="chord-snap" title="Where the chord may change on the strip: on the detected beats, a fraction of a beat, or bars (assumes 4/4).">Snap
+            <select id="chord-snap">
+              <option value="off">Off</option>
+              <option value="0.25">¼ beat</option>
+              <option value="0.5">½ beat</option>
+              <option value="1" selected>Beat</option>
+              <option value="2">2 beats</option>
+              <option value="bar">Bar</option>
+            </select>
+            <output id="chord-tempo" title="Detected tempo. Slow songs may be counted in half beats.">–</output>
+          </label>
+          <ol id="chord-list" class="readout-notes chords" title="How likely each chord is. The first is the one on the strip."></ol>
+        </aside>
         <div id="roll" class="roll"></div>
         <aside id="readout" class="readout">
           <h2>At cursor</h2>
@@ -115,11 +145,16 @@
             <p><span class="swatch heat"></span> colour = sound energy at that pitch, overtones included</p>
             <p><span class="swatch detected"></span> blue box = detected note (what's listed above)</p>
             <p><span class="swatch open"></span> open-string notes (standard tuning)</p>
+            <p><span class="swatch important"></span> gold box = marked important · <span class="swatch excluded"></span> dashed = excluded</p>
+            <p><span class="swatch selection"></span> Shift+drag selects a span; the Chord panel shows its chords</p>
+            <p><span class="swatch chord"></span> top lane = best chord guess over time (uses the chord Window); ticks = beats, brighter = bars</p>
           </div>
         </aside>
       </div>
     </section>
   </main>
+
+  <div id="mark-menu" class="mark-menu" role="menu" hidden></div>
 
   <footer class="muted">Everything runs in your browser. Results are estimates from a Fourier analysis, so trust your ears.</footer>
 
